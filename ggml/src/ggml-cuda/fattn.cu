@@ -638,11 +638,18 @@ static bool ggml_cuda_fattn_tile_mask_arch(const int cc) {
     return rdna || nv;
 }
 
+// whether a kernel of this device reads a tile mask: the sparse MMA kernel, or the tile kernel of fattn-tile.cuh on
+// AMD without WMMA (GCN/CDNA). Not RDNA2: it has its own attention of a list per query (qattn-i8.cu, #46)
+static bool ggml_cuda_fattn_tile_mask_reads(const int cc) {
+    return ggml_cuda_fattn_tile_mask_arch(cc) ||
+        (GGML_CUDA_CC_IS_AMD(cc) && !amd_wmma_available(cc) && !GGML_CUDA_CC_IS_RDNA2(cc));
+}
+
 // whether every device has such a kernel: the graph builder asks before it emits tile masks (ggml_moe_cache.qsa_tiles)
 bool ggml_cuda_fattn_tile_mask_supported() {
     const ggml_cuda_device_info & info = ggml_cuda_info();
     for (int i = 0; i < info.device_count; i++) {
-        if (!ggml_cuda_fattn_tile_mask_arch(info.devices[i].cc)) {
+        if (!ggml_cuda_fattn_tile_mask_reads(info.devices[i].cc)) {
             return false;
         }
     }
@@ -748,7 +755,14 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
         const bool ok = ggml_cuda_fattn_tile_mask_arch(cc) && gqa_opt_applies && logit_softcap == 0.0f && K->ne[0] == 256 && V->ne[0] == 256 &&
             gqa_ratio % 4 == 0 && Q->ne[1] > 8 && Q->ne[3] == 1 && (mask->ne[1] == 16 || mask->ne[1] == 8 || mask->ne[1] == 1);
-        return ok ? BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_NONE;
+        if (ok) {
+            return BEST_FATTN_KERNEL_MMA_F16;
+        }
+        // AMD without WMMA (GCN/CDNA, RDNA2): the tile kernel, gathering the listed q8_0 K / q4_0 V rows (fattn-tile.cuh)
+        const bool tile = GGML_CUDA_CC_IS_AMD(cc) && !amd_wmma_available(cc) && gqa_opt_applies && logit_softcap == 0.0f &&
+            K->ne[0] == 256 && V->ne[0] == 256 && K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q4_0 &&
+            gqa_ratio % 2 == 0 && Q->ne[3] == 1 && mask->ne[1] == 16;
+        return tile ? BEST_FATTN_KERNEL_TILE : BEST_FATTN_KERNEL_NONE;
     }
 
     if (mask && mask->ne[2] != 1) {
