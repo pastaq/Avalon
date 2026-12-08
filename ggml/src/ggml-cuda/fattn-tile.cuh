@@ -959,7 +959,7 @@ static __global__ void flash_attn_tile(
     // Skip unused kernel variants for faster compilation:
 
     if ((use_logit_softcap && !(DV == 128 || DV == 256 || DV == 512)) ||
-            (tiles && (DKQ != 256 || DV != 256 || ncols1 != 16 || use_logit_softcap))) {
+            (tiles && (DKQ != 256 || DV != 256 || (ncols1 != 16 && ncols1 != 1) || use_logit_softcap))) {
         GGML_UNUSED_VARS(Q, K, V, mask, sinks, KV_max, dst, dst_meta, scale,
             max_bias, m0, m1, n_head_log2, logit_softcap,
             ne00, ne01, ne02, ne03,
@@ -1372,6 +1372,20 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
     GGML_ABORT("fatal error");
 }
 
+// a tile mask of one query tile of ncols1 queries and ncols2 heads per block: no logit softcap (the caller checked), and
+// the tile's width is the mask's (launch_fattn asserts ncols1 == mask->ne[1])
+template <int DKQ, int DV, int ncols1, int ncols2>
+static void launch_fattn_tile_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const int cc        = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    const int warp_size = 32;
+    const int nwarps    = ggml_cuda_fattn_tile_get_nthreads (DKQ, DV, ncols1*ncols2, cc) / warp_size;
+    const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(DKQ, DV, ncols1*ncols2, cc);
+
+    fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, ncols1, ncols2, false, true>;
+    launch_fattn<DV, ncols1, ncols2>
+        (ctx, dst, fattn_kernel, nwarps, 0, nbatch_fa, false, false, false, true, warp_size);
+}
+
 template <int DKQ, int DV, bool use_logit_softcap>
 static void launch_fattn_tile_switch_ncols2(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * KQV  = dst;
@@ -1386,20 +1400,18 @@ static void launch_fattn_tile_switch_ncols2(ggml_backend_cuda_context & ctx, ggm
     GGML_ASSERT(Q->ne[2] % K->ne[2] == 0);
     const int gqa_ratio = Q->ne[2] / K->ne[2];
 
-    // a tile mask (ggml_qsa_select_tiles, see ggml_cuda_get_best_fattn_kernel): one query tile of 16 per block, two heads,
-    // the listed q8_0 K / q4_0 V rows gathered by the kernel
+    // a tile mask (ggml_qsa_select_tiles, see ggml_cuda_get_best_fattn_kernel): one query tile per block, two heads,
+    // the listed q8_0 K / q4_0 V rows gathered by the kernel. The tile is of 16 queries, or of 1 query where the graph
+    // builder went to a list per query (qsa_tile_cols: past qsa_query_min_kv cells)
     if (mask && mask->op == GGML_OP_QSA_SELECT && ggml_get_op_params_i32(mask, 1) == GGML_QSA_SELECT_TILE_MASK) {
         if constexpr (DKQ == 256 && DV == 256 && !use_logit_softcap) {
             GGML_ASSERT(gqa_ratio % 2 == 0 && K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q4_0);
-            const int cc        = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-            const int warp_size = 32;
-            constexpr int ncols1 = 16;
-            constexpr int ncols2 = 2;
-            const int nwarps    = ggml_cuda_fattn_tile_get_nthreads (DKQ, DV, ncols1*ncols2, cc) / warp_size;
-            const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(DKQ, DV, ncols1*ncols2, cc);
-            fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, ncols1, ncols2, use_logit_softcap, true>;
-            launch_fattn<DV, ncols1, ncols2>
-                (ctx, dst, fattn_kernel, nwarps, 0, nbatch_fa, false, false, false, true, warp_size);
+            GGML_ASSERT(mask->ne[1] == 16 || mask->ne[1] == 1);
+            if (mask->ne[1] == 1) {
+                launch_fattn_tile_mask<DKQ, DV, 1, 2>(ctx, dst);
+            } else {
+                launch_fattn_tile_mask<DKQ, DV, 16, 2>(ctx, dst);
+            }
             return;
         }
         GGML_ABORT("flash-attn tile: a tile mask needs DKQ = DV = 256 and no logit softcap");
