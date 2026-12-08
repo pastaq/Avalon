@@ -959,7 +959,7 @@ static __global__ void flash_attn_tile(
     // Skip unused kernel variants for faster compilation:
 
     if ((use_logit_softcap && !(DV == 128 || DV == 256 || DV == 512)) ||
-            (tiles && (DKQ != 256 || DV != 256 || (ncols1 != 16 && ncols1 != 1) || use_logit_softcap))) {
+            (tiles && (DKQ != 256 || DV != 256 || (ncols1 != 16 && ncols1 != 8 && ncols1 != 1) || use_logit_softcap))) {
         GGML_UNUSED_VARS(Q, K, V, mask, sinks, KV_max, dst, dst_meta, scale,
             max_bias, m0, m1, n_head_log2, logit_softcap,
             ne00, ne01, ne02, ne03,
@@ -1401,14 +1401,16 @@ static void launch_fattn_tile_switch_ncols2(ggml_backend_cuda_context & ctx, ggm
     const int gqa_ratio = Q->ne[2] / K->ne[2];
 
     // a tile mask (ggml_qsa_select_tiles, see ggml_cuda_get_best_fattn_kernel): one query tile per block, two heads,
-    // the listed q8_0 K / q4_0 V rows gathered by the kernel. The tile is of 16 queries, or of 1 query where the graph
-    // builder went to a list per query (qsa_tile_cols: past qsa_query_min_kv cells)
+    // the listed q8_0 K / q4_0 V rows gathered by the kernel. The tile's width is the mask's: 16 queries, 8 forced by
+    // LLAMA_QSA_TILE_COLS=8, or 1 where the graph builder went to a list per query (qsa_tile_cols)
     if (mask && mask->op == GGML_OP_QSA_SELECT && ggml_get_op_params_i32(mask, 1) == GGML_QSA_SELECT_TILE_MASK) {
         if constexpr (DKQ == 256 && DV == 256 && !use_logit_softcap) {
             GGML_ASSERT(gqa_ratio % 2 == 0 && K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q4_0);
-            GGML_ASSERT(mask->ne[1] == 16 || mask->ne[1] == 1);
+            GGML_ASSERT(mask->ne[1] == 16 || mask->ne[1] == 8 || mask->ne[1] == 1);
             if (mask->ne[1] == 1) {
                 launch_fattn_tile_mask<DKQ, DV, 1, 2>(ctx, dst);
+            } else if (mask->ne[1] == 8) {
+                launch_fattn_tile_mask<DKQ, DV, 8, 2>(ctx, dst);
             } else {
                 launch_fattn_tile_mask<DKQ, DV, 16, 2>(ctx, dst);
             }

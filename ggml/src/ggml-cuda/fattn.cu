@@ -761,7 +761,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         // AMD without WMMA (GCN/CDNA, RDNA2): the tile kernel, gathering the listed q8_0 K / q4_0 V rows (fattn-tile.cuh)
         const bool tile = GGML_CUDA_CC_IS_AMD(cc) && !amd_wmma_available(cc) && gqa_opt_applies && logit_softcap == 0.0f &&
             K->ne[0] == 256 && V->ne[0] == 256 && K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q4_0 &&
-            gqa_ratio % 2 == 0 && Q->ne[3] == 1 && (mask->ne[1] == 16 || mask->ne[1] == 1);
+            gqa_ratio % 2 == 0 && Q->ne[3] == 1 && (mask->ne[1] == 16 || mask->ne[1] == 8 || mask->ne[1] == 1);
         return tile ? BEST_FATTN_KERNEL_TILE : BEST_FATTN_KERNEL_NONE;
     }
 
