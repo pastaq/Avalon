@@ -794,7 +794,10 @@ static __global__ void top_k_radix_row(
                 [&](int pos, int i, uint32_t) { row_dst[pos] = i; },
                 [&](int pos, int i, uint32_t key) { c_key[pos] = key; c_col[pos] = i; },
                 // the histograms are free until the next pass clears them: the selection's masks go there
-                use_masks && 2*((live + warp_size - 1) / warp_size) <= SUB*NB ? (uint32_t *) &hist[0][0] : nullptr);
+                // a mask holds one ballot in a uint32_t: on a 64-lane warp the upper lanes are lost,
+                // and the two passes then disagree on the write offsets
+                warp_size == 32 && use_masks && 2*((live + warp_size - 1) / warp_size) <= SUB*NB
+                    ? (uint32_t *) &hist[0][0] : nullptr);
             compact = true;
         }
     }
