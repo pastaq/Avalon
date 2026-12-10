@@ -4924,10 +4924,22 @@ void llama_context::seq_snapshots_capture(const llama_ubatch & ubatch) {
                     break;
                 }
             }
-            sn.buf.reset(ggml_backend_buft_alloc_buffer(buft ? buft : ggml_backend_cpu_buffer_type(), size));
-            if (!sn.buf) {
-                continue;
+            // room for twice the state: the state grows with the conversation, and a buffer only retires on
+            // the next grow, so the buffers kept below add up to less than one more state of the largest size
+            ggml_backend_buffer_ptr buf(ggml_backend_buft_alloc_buffer(buft ? buft : ggml_backend_cpu_buffer_type(), size * 2));
+            if (!buf) {
+                buf.reset(ggml_backend_buft_alloc_buffer(buft ? buft : ggml_backend_cpu_buffer_type(), size));
+                if (!buf) {
+                    continue;
+                }
             }
+            if (sn.buf) {
+                // never free a pinned buffer here: freeing one asks the device to go quiet, and the graph in
+                // flight has hosted MoE blocks waiting for the host's plan, so that wait may never return.
+                // Hand it to the pool instead, which keeps buffers until the context goes away anyway.
+                snap_bufs.push_back(std::move(sn.buf));
+            }
+            sn.buf = std::move(buf);
         }
         llama_io_write_snapshot io((uint8_t *) ggml_backend_buffer_get_base(sn.buf.get()), size, backends);
         try {
@@ -4958,11 +4970,16 @@ size_t llama_context::state_seq_capture(llama_seq_id seq_id, llama_state_seq_fla
         }
         // a state grows by a few MiB from a request to the next: room for it, so that the pinned buffer is allocated
         // once (freeing one synchronizes every stream)
-        capture_buf.reset();
-        capture_buf.reset(ggml_backend_buft_alloc_buffer(buft ? buft : ggml_backend_cpu_buffer_type(), size + size / 16));
-        if (!capture_buf) {
+        ggml_backend_buffer_ptr buf(ggml_backend_buft_alloc_buffer(buft ? buft : ggml_backend_cpu_buffer_type(), size + size / 16));
+        if (!buf) {
             return 0;
         }
+        if (capture_buf) {
+            // the same reason as in seq_snapshots_capture: this runs while a request is in flight, and freeing
+            // a pinned buffer waits for every stream, which the hosted MoE may never answer
+            snap_bufs.push_back(std::move(capture_buf));
+        }
+        capture_buf = std::move(buf);
     }
     llama_io_write_snapshot io((uint8_t *) ggml_backend_buffer_get_base(capture_buf.get()), size, backends);
     try {
