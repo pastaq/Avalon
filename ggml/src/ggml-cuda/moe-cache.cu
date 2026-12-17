@@ -2480,6 +2480,14 @@ static const moe_cache_layer * moe_cache_layer_of(const moe_cache_device & devic
 #else
 #define MOE_SPLIT_WAIT_BUDGET 5000000000ull
 #endif
+// a hosted wait (the CPU's rows, the moved expert, the side stream) longer than this gives up too and copies stale
+// data: an aborted request never publishes, and the kernel parked on it holds the GPU at 100 percent with the
+// server answering /health (Avalon#106). The waits publish within milliseconds, 30 s is not a timeout in practice
+#if defined(GGML_USE_HIP)
+#define MOE_HOSTED_WAIT_BUDGET 3000000000ull
+#else
+#define MOE_HOSTED_WAIT_BUDGET 30000000000ull
+#endif
 static bool moe_cache_expert_split() {
     static const bool on = getenv("GGML_MOE_CACHE_EXPERT_SPLIT") && atoi(getenv("GGML_MOE_CACHE_EXPERT_SPLIT")) != 0;
     return on;
@@ -8404,6 +8412,10 @@ static void moe_host_rows_run() {
     __builtin_ia32_sfence();
 #endif
     *g_rows_flag_h = ++g_rows_count;
+    if (const uint32_t lost = g_rows_flag_h[31]) {
+        g_rows_flag_h[31] = 0;
+        MOE_CACHE_LOG("[moe-cache] host rows: batch %u was abandoned by its wait kernel, its rows were stale\n", lost);
+    }
 }
 
 // one block: the count waited for, the batch's slot copied (volatile: the mapped memory changes between replays), the
@@ -8412,7 +8424,17 @@ static __global__ void k_host_rows_wait(volatile uint32_t * flag, uint32_t * tic
     __shared__ uint32_t want;
     if (threadIdx.x == 0) {
         want = ticket[0] + 1;
+        // the ceiling for one batch: an aborted request never publishes, and the kernel parked here holds the GPU
+        // at 100 percent with the server answering /health (Avalon#106 family). wall clock: core cycles under
+        // clock64 stretch when the card downclocks while idle
+        const unsigned long long start = moe_tl_clock();
         while ((int32_t) (flag[0] - want) < 0) {
+            if (moe_tl_clock() - start > MOE_HOSTED_WAIT_BUDGET) {
+                // the batch is abandoned: copy the stale rows, move the ticket along so the next request runs, and
+                // leave flag[31] for the host to log. Not a return: the other threads wait at the barrier below.
+                flag[31] = want;
+                break;
+            }
             moe_hosted_pause();
         }
         __threadfence_system();
@@ -8966,8 +8988,11 @@ static __global__ void k_moe_split_wait(const uint32_t * d_expect, const volatil
                                         volatile unsigned long long * tl) {
     if (threadIdx.x == 0) {
         const uint32_t expect = *d_expect;
-        const unsigned long long t0 = tl ? moe_tl_clock() : 0;
+        const unsigned long long t0 = moe_tl_clock();
         while ((int32_t) (*flag - expect) < 0) {
+            if (moe_tl_clock() - t0 > MOE_HOSTED_WAIT_BUDGET) {
+                break;   // abandoned request: copy the stale plan (Avalon#106)
+            }
             moe_hosted_pause();
         }
         __threadfence_system();
@@ -9235,7 +9260,11 @@ static __global__ void k_split_card_psum(const uint64_t * d_plan, const uint64_t
 
 static __global__ void k_side_wait(volatile uint32_t * side, int naps) {   // SHEXP_STREAM, stream 1: this layer's publication
     const uint32_t target = side[2] + 1;
+    const unsigned long long t0 = moe_tl_clock();
     while ((int32_t) (side[0] - target) < 0) {
+        if (moe_tl_clock() - t0 > MOE_HOSTED_WAIT_BUDGET) {
+            break;   // abandoned: the ticket still advances, the chain behind it waits on side[2]
+        }
         for (int k = 0; k < naps; k++) {
             moe_hosted_pause();
         }
@@ -9321,7 +9350,11 @@ static __global__ void k_moe_hosted_merge(const uint32_t * d_expect, const volat
     }
     if (side && blockIdx.x == nb - 1) {   // SHEXP_STREAM: the nodes stream 1 ran for this layer are done
         if (threadIdx.x == 0) {
+            const unsigned long long t0 = moe_tl_clock();
             while ((int32_t) (side[1] - side[0]) < 0) {
+                if (moe_tl_clock() - t0 > MOE_HOSTED_WAIT_BUDGET) {
+                    break;   // the side stream's nodes were abandoned with their request (Avalon#106)
+                }
                 moe_hosted_pause();
             }
             __threadfence();
@@ -9341,8 +9374,11 @@ static __global__ void k_moe_hosted_merge(const uint32_t * d_expect, const volat
     if (threadIdx.x == 0) {
         zero = 0;
         expect = *d_expect;
-        const unsigned long long t0 = tl ? moe_tl_clock() : 0;
+        const unsigned long long t0 = moe_tl_clock();
         while ((int32_t) (*flag - expect) < 0) {
+            if (moe_tl_clock() - t0 > MOE_HOSTED_WAIT_BUDGET) {
+                break;   // abandoned request: copy the stale rows, the warm-up below still sees warm.stop (Avalon#106)
+            }
             moe_hosted_pause();
         }
         if (warm.nblocks) {
@@ -12499,8 +12535,11 @@ void ggml_cuda_moe_f16_rows_in(float * const * pieces, const int64_t * piece_row
 // goes on issuing the ring's copies and queueing the groups while the CPU computes
 static __global__ void k_moe_ring_cpu_wait(const volatile int32_t * flag, const int32_t need, unsigned long long * stall) {
     if (threadIdx.x == 0) {
-        const unsigned long long t0 = stall ? moe_tl_clock() : 0;   // DIAGNOSTIC GGML_CUDA_MOE_RING_CPU_STALL
+        const unsigned long long t0 = moe_tl_clock();   // DIAGNOSTIC GGML_CUDA_MOE_RING_CPU_STALL
         while (*flag < need) {
+            if (moe_tl_clock() - t0 > MOE_HOSTED_WAIT_BUDGET) {
+                break;   // the worker was abandoned with its request: copy the stale rows (Avalon#106)
+            }
             moe_hosted_pause();
         }
         if (stall) {   // [0] intermediate passes' ticks, [1] their count, [2] last pass's ticks, [3] its count
