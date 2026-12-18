@@ -8863,9 +8863,13 @@ static __global__ void k_moe_hosted_enter(const float * act, float * h_act, bloc
         if (blockIdx.x == 0) {
             if (rt.x && rt.tagged) {   // the router's rows, tagged with this layer
                 const int n = rt.ncols * rt.nrows;
+                const unsigned long long t_rt = moe_tl_clock();
                 for (int i = threadIdx.x; i < n; i += blockDim.x) {
                     uint64_t w = moe_load_relaxed_device(rt.tagged + i);
                     while ((uint32_t) (w >> 32) != pub_tag) {
+                        if (moe_tl_clock() - t_rt > MOE_HOSTED_WAIT_BUDGET) {
+                            break;   // abandoned request: the top-k reads stale rows (Avalon#106 family)
+                        }
                         ggml_cuda_poll_pause();
                         w = moe_load_relaxed_device(rt.tagged + i);
                     }
@@ -8874,7 +8878,11 @@ static __global__ void k_moe_hosted_enter(const float * act, float * h_act, bloc
                 __syncthreads();
             } else if (rt.x) {   // the router's rows
                 if (threadIdx.x == 0) {
+                    const unsigned long long t_rt = moe_tl_clock();
                     while (ggml_cuda_load_relaxed_device(rt.done) < (unsigned) rt.nrows) {
+                        if (moe_tl_clock() - t_rt > MOE_HOSTED_WAIT_BUDGET) {
+                            break;   // abandoned request: the top-k reads stale rows (Avalon#106 family)
+                        }
                         ggml_cuda_poll_pause();
                     }
                     *rt.done = 0;   // for the next layer (stream-ordered)
