@@ -8945,7 +8945,11 @@ static __global__ void k_moe_hosted_enter(const float * act, float * h_act, bloc
         __threadfence_system();
         mail->seq = value;
         __threadfence_system();
+        const unsigned long long t_plan = moe_tl_clock();
         while ((int32_t) (*flag - value) < 0) {
+            if (moe_tl_clock() - t_plan > MOE_HOSTED_WAIT_BUDGET) {
+                break;   // abandoned request: copy the stale plan (Avalon#106 family)
+            }
             moe_plan_pause();
         }
         __threadfence_system();
