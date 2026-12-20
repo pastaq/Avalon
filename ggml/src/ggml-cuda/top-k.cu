@@ -851,6 +851,7 @@ static bool top_k_reg_cuda(const float * src, int * dst, int ncols, int nrows, i
 // 8 blocks for 4 passes and their grid barriers, ~140 us; GGML_CUDA_TOPK_SMALL=0 keeps it. Checked against it in a
 // server (top-16 of 248,320 columns, 8 rows, every call of 563 steps): the same columns in the same order; step (ISTA
 // IQ3_XXS, DFlash2, HRX, 3 + 3 runs) -0.085 ms english, -0.05 ms code, same texts
+#if !defined(GGML_USE_HIP) || (!defined(__GFX9__) && !defined(__GFX8__))
 template <int K>
 __launch_bounds__(1024, 1)
 static __global__ void top_k_small(const float * __restrict__ src, int * __restrict__ dst, const int ncols, const int k) {
@@ -937,6 +938,7 @@ static __global__ void top_k_small(const float * __restrict__ src, int * __restr
         dst[(size_t) row * k + pos] = (int) col;
     }
 }
+#endif // !defined(GGML_USE_HIP) || (!defined(__GFX9__) && !defined(__GFX8__))
 
 static bool top_k_small_cuda(const float * src, int * dst, int ncols, int nrows, int k, cudaStream_t stream, const int * n_live) {
     static const bool on = [] { const char * e = getenv("GGML_CUDA_TOPK_SMALL"); return !e || atoi(e) != 0; }();
@@ -944,6 +946,9 @@ static bool top_k_small_cuda(const float * src, int * dst, int ncols, int nrows,
             ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size != 32) {
         return false;
     }
+#if defined(GGML_USE_HIP) && (defined(__GFX9__) || defined(__GFX8__))
+    return false;   // wave64: the small kernel is not compiled, the radix selection keeps these rows
+#else
     if (k <= 8) {
         top_k_small<8><<<nrows, 1024, 0, stream>>>(src, dst, ncols, k);
     } else {
@@ -951,6 +956,7 @@ static bool top_k_small_cuda(const float * src, int * dst, int ncols, int nrows,
     }
     CUDA_CHECK(cudaGetLastError());
     return true;
+#endif
 }
 
 static void top_k_radix_cuda(
