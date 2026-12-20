@@ -165,7 +165,7 @@ __device__ __forceinline__ float xmov(float v) {
 }
 #else
 template <int O>
-__device__ __forceinline__ float xmov(float v) { return __shfl_xor_sync(0xffffffffu, v, O); }
+__device__ __forceinline__ float xmov(float v) { return __shfl_xor_sync(0xffffffffu, v, O, warpSize); }
 #endif
 
 __host__ __device__ constexpr int pow2_ceil(int t) { return t <= 1 ? 1 : t <= 2 ? 2 : t <= 4 ? 4 : t <= 8 ? 8 : t <= 16 ? 16 : 32; }

@@ -58,7 +58,7 @@ __device__ __forceinline__ int df2_xmov_i32(int v) {
     if constexpr (O == 16) return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
     else return __builtin_amdgcn_update_dpp(0, v, 0x160 + O, 0xf, 0xf, false);
 #else
-    return __shfl_xor_sync(0xffffffffu, v, O);
+    return __shfl_xor_sync(0xffffffffu, v, O, warpSize);
 #endif
 }
 
@@ -764,8 +764,8 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
             float v[8], tmax = -INFINITY;
 #pragma unroll
             for (int u = 0; u < 8; ++u) { v[u] = Sc[qi * 33 + sub * 8 + u]; tmax = fmaxf(tmax, v[u]); }
-            tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffffu, tmax, 1));
-            tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffffu, tmax, 2));
+            tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffffu, tmax, 1, warpSize));
+            tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffffu, tmax, 2, warpSize));
             const float m_old = m_s[qi];
             const float mn = fmaxf(m_old, tmax);
             const float corr = (m_old == -INFINITY) ? 0.0f : __expf(m_old - mn);
@@ -782,8 +782,8 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
             pdst[1] = f2bf16x2(pf[2], pf[3]);
             pdst[2] = f2bf16x2(pf[4], pf[5]);
             pdst[3] = f2bf16x2(pf[6], pf[7]);
-            psum += __shfl_xor_sync(0xffffffffu, psum, 1);
-            psum += __shfl_xor_sync(0xffffffffu, psum, 2);
+            psum += __shfl_xor_sync(0xffffffffu, psum, 1, warpSize);
+            psum += __shfl_xor_sync(0xffffffffu, psum, 2, warpSize);
             if (sub == 0) { l_s[qi] = l_s[qi] * corr + psum; m_s[qi] = mn; corr_s[qi] = corr; }
         }
         __syncthreads();
